@@ -7,6 +7,8 @@ from pathlib import Path
 from dotenv import load_dotenv
 from openai import OpenAI
 from telegram import Update, Bot
+from datetime import datetime, timedelta
+import pytz
 from telegram.ext import ApplicationBuilder, MessageHandler, filters, ContextTypes
 
 # ── Setup ──────────────────────────────────────────────────────
@@ -178,6 +180,38 @@ async def send_private(bot: Bot, user_id: int, text: str):
     except Exception as e:
         log.error("Could not DM user %d: %s", user_id, e)
 
+async def check_reminder_intent(text: str) -> dict:
+    """Uses LLM to check if the message wants to schedule a reminder."""
+    now_ist = datetime.now(pytz.timezone("Asia/Kolkata"))
+    prompt = (
+        f"Message: \"{text}\"\n\n"
+        f"Right now the time in IST is: {now_ist.isoformat()}\n"
+        "Does this message ask to remind them or schedule a message for the future?\n"
+        "Reply ONLY with valid JSON in this exact format, with no markdown code blocks:\n"
+        "If yes: {\"has_reminder\": true, \"remind_time_iso\": \"YYYY-MM-DDTHH:MM:SS\", \"message_for_vinnie\": \"message to send vinnie\", \"message_for_paddu\": \"message to send paddu\"}\n"
+        "If no: {\"has_reminder\": false}"
+    )
+    try:
+        response = client.chat.completions.create(
+            model="openai/gpt-4o-mini",
+            messages=[{"role": "system", "content": prompt}],
+            response_format={"type": "json_object"}
+        )
+        return json.loads(response.choices[0].message.content)
+    except Exception as e:
+        log.error("Reminder check failed: %s", e)
+        return {"has_reminder": false}
+
+async def send_reminder_job(context: ContextTypes.DEFAULT_TYPE):
+    job = context.job
+    vinnie_msg = job.data.get("message_for_vinnie")
+    paddu_msg = job.data.get("message_for_paddu")
+    bot = context.bot
+    if VINNIE_ID and vinnie_msg:
+        await send_private(bot, VINNIE_ID, vinnie_msg)
+    if PADDU_ID and paddu_msg:
+        await send_private(bot, PADDU_ID, paddu_msg)
+
 
 # ── Detection logic ──────────────────────────────────────────
 def is_tension(text: str) -> bool:
@@ -230,6 +264,29 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # ── Always record the message in history ──
     add_to_history(chat_key, "user", text, sender_name)
+
+    # ── Check for reminders ──
+    REMINDER_KW = ["remind", "meet", "schedule", "remember"]
+    if any(kw in text.lower() for kw in REMINDER_KW) or is_called(text) or not is_group:
+        # Check intent
+        reminder_data = await check_reminder_intent(text)
+        if reminder_data and reminder_data.get("has_reminder"):
+            try:
+                remind_dt = datetime.fromisoformat(reminder_data["remind_time_iso"])
+                now_ist = datetime.now(pytz.timezone("Asia/Kolkata"))
+                if remind_dt.tzinfo is None:
+                    # assume IST
+                    remind_dt = pytz.timezone("Asia/Kolkata").localize(remind_dt)
+                delay = (remind_dt - now_ist).total_seconds()
+                if delay > 0:
+                    context.job_queue.run_once(send_reminder_job, delay, data=reminder_data)
+                    ack_msg = f"Got it. I'll remind both of you at {remind_dt.strftime('%I:%M %p')}."
+                    await update.message.reply_text(ack_msg)
+                    add_to_history(chat_key, "assistant", ack_msg, "Harshith")
+                    save_memory()
+                    return
+            except Exception as e:
+                log.error("Failed to schedule reminder: %s", e)
 
     # ── Private chat: always respond ──
     if not is_group:
