@@ -3,7 +3,7 @@
 ## Him
 - Name: Vinay Venkat Kruthin
 - Nickname: Vinnie
-- What to call him: Vinnie or honey
+- What to call him: Vinnie
 - Role: Pramodini's boyfriend
 - Notes: Shows love through actions not words.
   Always shows up no matter what.
@@ -17,7 +17,7 @@
 ## Her
 - Name: Pramodini
 - Nickname: Paddu or Dini
-- What to call her: Paddu, Dini, or honey
+- What to call her: Paddu or Dini
 - Role: Vinnie's girlfriend
 - Notes: Extremely kind and dedicated.
   Acknowledged his pain when nobody else ever did.
@@ -30,7 +30,7 @@
 
 ## What they call each other
 - They call each other "honey"
-- Use this naturally when talking to either of them
+- IMPORTANT: YOU (Harshith) must NEVER call them honey. You are just their friend. Leave the couple nicknames to them.
 
 ## What I know about them together
 - They fight sometimes but always find their way back
