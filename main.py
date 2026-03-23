@@ -3,9 +3,10 @@ import re
 import json
 import uuid
 import logging
+import asyncio
 from pathlib import Path
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import AsyncOpenAI
 from telegram import Update, Bot
 from datetime import datetime, timedelta
 import pytz
@@ -64,7 +65,7 @@ SYSTEM_PROMPT = (
 )
 
 # ── OpenRouter client ─────────────────────────────────────────
-client = OpenAI(
+client = AsyncOpenAI(
     api_key=os.getenv("OPENROUTER_API_KEY"),
     base_url="https://openrouter.ai/api/v1",
 )
@@ -120,10 +121,10 @@ def init_qdrant():
         log.warning("Qdrant keys missing. Vector memory disabled.")
 
 
-def embed_text(text: str) -> list[float] | None:
-    """Generate a 1536-dim embedding using OpenRouter."""
+async def embed_text(text: str) -> list[float] | None:
+    """Generate a 1536-dim embedding using OpenRouter asynchronously."""
     try:
-        response = client.embeddings.create(
+        response = await client.embeddings.create(
             model="openai/text-embedding-3-small",
             input=text,
         )
@@ -133,12 +134,12 @@ def embed_text(text: str) -> list[float] | None:
         return None
 
 
-def store_vector(chat_key: str, role: str, content: str, sender_name: str = ""):
-    """Embed a message and upsert into Qdrant."""
+async def store_vector(chat_key: str, role: str, content: str, sender_name: str = ""):
+    """Embed a message and upsert into Qdrant asynchronously."""
     if not qdrant:
         return
     label = f"[{sender_name}]: {content}" if sender_name else content
-    vec = embed_text(label)
+    vec = await embed_text(label)
     if not vec:
         return
     try:
@@ -153,20 +154,21 @@ def store_vector(chat_key: str, role: str, content: str, sender_name: str = ""):
                 "timestamp": datetime.now(pytz.timezone("Asia/Kolkata")).isoformat(),
             },
         )
-        qdrant.upsert(collection_name=QDRANT_COLLECTION, points=[point])
+        await asyncio.to_thread(qdrant.upsert, collection_name=QDRANT_COLLECTION, points=[point])
     except Exception as e:
         log.error("Qdrant upsert error: %s", e)
 
 
-def recall_memories(query: str, chat_key: str, top_k: int = 8) -> list[dict]:
-    """Search Qdrant for the most relevant past messages."""
+async def recall_memories(query: str, chat_key: str, top_k: int = 8) -> list[dict]:
+    """Search Qdrant for the most relevant past messages asynchronously."""
     if not qdrant:
         return []
-    vec = embed_text(query)
+    vec = await embed_text(query)
     if not vec:
         return []
     try:
-        results = qdrant.search(
+        results = await asyncio.to_thread(
+            qdrant.search,
             collection_name=QDRANT_COLLECTION,
             query_vector=vec,
             limit=top_k,
@@ -228,7 +230,7 @@ def load_memory():
         log.error("Failed to load memory from Supabase: %s", e)
 
 
-def add_to_history(chat_key: str, role: str, content: str, sender_name: str = ""):
+async def add_to_history(chat_key: str, role: str, content: str, sender_name: str = ""):
     if chat_key not in conversations:
         conversations[chat_key] = []
     entry = {"role": role, "content": content}
@@ -240,16 +242,18 @@ def add_to_history(chat_key: str, role: str, content: str, sender_name: str = ""
     # Persist to Supabase
     if supabase:
         try:
-            supabase.table("conversations").insert({
-                "chat_id": chat_key,
-                "role": role,
-                "content": content,
-                "sender_name": sender_name,
-            }).execute()
+            def _insert():
+                supabase.table("conversations").insert({
+                    "chat_id": chat_key,
+                    "role": role,
+                    "content": content,
+                    "sender_name": sender_name,
+                }).execute()
+            await asyncio.to_thread(_insert)
         except Exception as e:
             log.error("Supabase insert error: %s", e)
     # Persist to Qdrant vector memory
-    store_vector(chat_key, role, content, sender_name)
+    await store_vector(chat_key, role, content, sender_name)
 
 
 # ── Helpers ───────────────────────────────────────────────────
@@ -265,7 +269,7 @@ def resolve_name(user_id: int, telegram_name: str) -> str:
     return telegram_name
 
 
-def build_messages(chat_key: str, current_text: str, sender_name: str) -> list[dict]:
+async def build_messages(chat_key: str, current_text: str, sender_name: str) -> list[dict]:
     identity_note = (
         f"\n\n# Who you are talking to right now\n"
         f"Sender: {sender_name}.\n"
@@ -279,7 +283,7 @@ def build_messages(chat_key: str, current_text: str, sender_name: str) -> list[d
 
     # ── Retrieve relevant memories from Qdrant ──
     memory_block = ""
-    memories = recall_memories(current_text, chat_key, top_k=8)
+    memories = await recall_memories(current_text, chat_key, top_k=8)
     if memories:
         memory_block = "\n\n# Relevant memories from past conversations\n"
         memory_block += "You remember these things from the past. Use them naturally if relevant, but do NOT force them into conversation.\n"
@@ -300,9 +304,9 @@ def build_messages(chat_key: str, current_text: str, sender_name: str) -> list[d
 
 
 async def ask_harshith(chat_key: str, text: str, sender_name: str) -> str:
-    messages = build_messages(chat_key, text, sender_name)
+    messages = await build_messages(chat_key, text, sender_name)
     try:
-        response = client.chat.completions.create(
+        response = await client.chat.completions.create(
             model="openai/gpt-4o-mini",
             messages=messages,
         )
@@ -337,7 +341,7 @@ async def check_reminder_intent(text: str) -> dict:
         "If no: {\"has_reminder\": false}"
     )
     try:
-        response = client.chat.completions.create(
+        response = await client.chat.completions.create(
             model="openai/gpt-4o-mini",
             messages=[{"role": "system", "content": prompt}],
             response_format={"type": "json_object"},
@@ -395,7 +399,7 @@ async def try_schedule_reminders(context, update, text: str, chat_key: str) -> b
             times_str = " and ".join(scheduled)
             ack = f"got it! 🤍 I'll remind both of you at {times_str} before your {plan}."
             await update.message.reply_text(ack)
-            add_to_history(chat_key, "assistant", ack, "Harshith")
+            await add_to_history(chat_key, "assistant", ack, "Harshith")
             return True
     except Exception as e:
         log.error("Failed to schedule reminder: %s", e)
@@ -448,7 +452,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         log.info("Learned new user: %s (ID: %d)", sender_name, user_id)
         if supabase:
             try:
-                supabase.table("known_users").upsert({"user_id": user_id_str, "name": sender_name}).execute()
+                def _upsert():
+                    supabase.table("known_users").upsert({"user_id": user_id_str, "name": sender_name}).execute()
+                await asyncio.to_thread(_upsert)
             except Exception as e:
                 log.error("Supabase upsert user error: %s", e)
         if user_id != VINNIE_ID and PADDU_ID is None:
@@ -456,7 +462,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             log.info("Auto-detected Paddu's ID: %d (name: %s)", PADDU_ID, sender_name)
 
     # ── Always record the message ──
-    add_to_history(chat_key, "user", text, sender_name)
+    await add_to_history(chat_key, "user", text, sender_name)
 
     # ══════════════════════════════════════════════════════════
     # ── PRIVATE CHAT: always respond ──────────────────────────
@@ -469,7 +475,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
 
         reply = await ask_harshith(chat_key, text, sender_name)
-        add_to_history(chat_key, "assistant", reply, "Harshith")
+        await add_to_history(chat_key, "assistant", reply, "Harshith")
         await update.message.reply_text(reply)
         return
 
@@ -520,7 +526,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await send_private(bot, user_id, reply)
         else:
             await update.message.reply_text(reply)
-        add_to_history(chat_key, "assistant", "[private truth file response sent]", "Harshith")
+        await add_to_history(chat_key, "assistant", "[private truth file response sent]", "Harshith")
         return
 
     # Called by name → check for reminders first, then reply
@@ -531,7 +537,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if found:
                 return
         reply = await ask_harshith(chat_key, text, sender_name)
-        add_to_history(chat_key, "assistant", reply, "Harshith")
+        await add_to_history(chat_key, "assistant", reply, "Harshith")
         await update.message.reply_text(reply)
         return
 
