@@ -201,6 +201,9 @@ async def ask_harshith(chat_key: str, text: str, sender_name: str) -> str:
             messages=messages,
         )
         reply = response.choices[0].message.content
+        # Strip accidental [Harshith]: prefix the LLM sometimes adds
+        if reply.startswith("[Harshith]:"):
+            reply = reply[len("[Harshith]:"):].strip()
         return reply
     except Exception as e:
         log.error("OpenRouter API error: %s", e)
@@ -216,14 +219,14 @@ async def send_private(bot: Bot, user_id: int, text: str):
         log.error("Could not DM user %d: %s", user_id, e)
 
 async def check_reminder_intent(text: str) -> dict:
-    """Uses LLM to check if the message wants to schedule a reminder."""
+    """Uses LLM to check if the message wants to schedule a reminder/meeting."""
     now_ist = datetime.now(pytz.timezone("Asia/Kolkata"))
     prompt = (
         f"Message: \"{text}\"\n\n"
         f"Right now the time in IST is: {now_ist.isoformat()}\n"
-        "Does this message ask to remind them or schedule a message for the future?\n"
-        "Reply ONLY with valid JSON in this exact format, with no markdown code blocks:\n"
-        "If yes: {\"has_reminder\": true, \"remind_time_iso\": \"YYYY-MM-DDTHH:MM:SS\", \"message_for_vinnie\": \"message to send vinnie\", \"message_for_paddu\": \"message to send paddu\"}\n"
+        "Does this message ask to set a reminder or schedule a meeting/plan for a future time?\n"
+        "Reply ONLY with valid JSON. No markdown.\n"
+        "If yes: {\"has_reminder\": true, \"meet_time_iso\": \"YYYY-MM-DDTHH:MM:SS\", \"plan_description\": \"short description of what they need to do\"}\n"
         "If no: {\"has_reminder\": false}"
     )
     try:
@@ -235,17 +238,16 @@ async def check_reminder_intent(text: str) -> dict:
         return json.loads(response.choices[0].message.content)
     except Exception as e:
         log.error("Reminder check failed: %s", e)
-        return {"has_reminder": false}
+        return {"has_reminder": False}
 
 async def send_reminder_job(context: ContextTypes.DEFAULT_TYPE):
     job = context.job
-    vinnie_msg = job.data.get("message_for_vinnie")
-    paddu_msg = job.data.get("message_for_paddu")
+    msg = job.data.get("message", "")
     bot = context.bot
-    if VINNIE_ID and vinnie_msg:
-        await send_private(bot, VINNIE_ID, vinnie_msg)
-    if PADDU_ID and paddu_msg:
-        await send_private(bot, PADDU_ID, paddu_msg)
+    if VINNIE_ID:
+        await send_private(bot, VINNIE_ID, msg)
+    if PADDU_ID:
+        await send_private(bot, PADDU_ID, msg)
 
 
 # ── Detection logic ──────────────────────────────────────────
@@ -312,15 +314,34 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reminder_data = await check_reminder_intent(text)
         if reminder_data and reminder_data.get("has_reminder"):
             try:
-                remind_dt = datetime.fromisoformat(reminder_data["remind_time_iso"])
+                meet_dt = datetime.fromisoformat(reminder_data["meet_time_iso"])
                 now_ist = datetime.now(pytz.timezone("Asia/Kolkata"))
-                if remind_dt.tzinfo is None:
-                    # assume IST
-                    remind_dt = pytz.timezone("Asia/Kolkata").localize(remind_dt)
-                delay = (remind_dt - now_ist).total_seconds()
-                if delay > 0:
-                    context.job_queue.run_once(send_reminder_job, delay, data=reminder_data)
-                    ack_msg = f"Got it. I'll remind both of you at {remind_dt.strftime('%I:%M %p')}."
+                if meet_dt.tzinfo is None:
+                    meet_dt = pytz.timezone("Asia/Kolkata").localize(meet_dt)
+
+                plan = reminder_data.get("plan_description", "your plan")
+
+                # Schedule 1 hour before
+                r1_dt = meet_dt - timedelta(hours=1)
+                r1_delay = (r1_dt - now_ist).total_seconds()
+                r1_msg = f"⏰ hey! just a heads up — {plan} is in 1 hour (at {meet_dt.strftime('%I:%M %p')}). get ready! 🤍"
+
+                # Schedule 30 minutes before
+                r2_dt = meet_dt - timedelta(minutes=30)
+                r2_delay = (r2_dt - now_ist).total_seconds()
+                r2_msg = f"⏰ 30 minutes! {plan} starts at {meet_dt.strftime('%I:%M %p')}. you got this. 🤍"
+
+                scheduled = []
+                if r1_delay > 0:
+                    context.job_queue.run_once(send_reminder_job, r1_delay, data={"message": r1_msg})
+                    scheduled.append(r1_dt.strftime('%I:%M %p'))
+                if r2_delay > 0:
+                    context.job_queue.run_once(send_reminder_job, r2_delay, data={"message": r2_msg})
+                    scheduled.append(r2_dt.strftime('%I:%M %p'))
+
+                if scheduled:
+                    times_str = " and ".join(scheduled)
+                    ack_msg = f"got it! 🤍 I'll remind both of you at {times_str} before your {plan}."
                     await update.message.reply_text(ack_msg)
                     add_to_history(chat_key, "assistant", ack_msg, "Harshith")
                     save_memory()
