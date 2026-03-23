@@ -9,6 +9,7 @@ from openai import OpenAI
 from telegram import Update, Bot
 from datetime import datetime, timedelta
 import pytz
+from supabase import create_client, Client
 from telegram.ext import ApplicationBuilder, MessageHandler, filters, ContextTypes
 
 # ── Setup ──────────────────────────────────────────────────────
@@ -57,9 +58,8 @@ client = OpenAI(
     base_url="https://openrouter.ai/api/v1",
 )
 
-# ── Persistent memory files ──────────────────────────────────
-CONVERSATIONS_FILE = BASE_DIR / "memory" / "conversations.json"
-KNOWN_USERS_FILE = BASE_DIR / "memory" / "known_users.json"
+# global vars
+supabase: Client | None = None
 
 # chat_id → list of {role, content, sender_name}
 conversations: dict[str, list[dict]] = {}
@@ -68,37 +68,61 @@ known_users: dict[str, str] = {}
 
 MAX_HISTORY = 50
 
+def init_supabase():
+    global supabase
+    url = os.getenv("SUPABASE_URL")
+    key = os.getenv("SUPABASE_KEY")
+    if url and key:
+        try:
+            supabase = create_client(url, key)
+            log.info("Linked to Supabase successfully.")
+        except Exception as e:
+            log.error("Failed to create Supabase client: %s", e)
+    else:
+        log.warning("Supabase keys missing. Memory will not persist.")
 
 def load_memory():
-    global conversations, known_users, PADDU_ID
-    if CONVERSATIONS_FILE.exists():
-        try:
-            conversations = json.loads(CONVERSATIONS_FILE.read_text(encoding="utf-8"))
-            log.info("Loaded conversation history (%d chats)", len(conversations))
-        except Exception as e:
-            log.warning("Could not load conversations: %s", e)
-            conversations = {}
-    if KNOWN_USERS_FILE.exists():
-        try:
-            known_users = json.loads(KNOWN_USERS_FILE.read_text(encoding="utf-8"))
-            log.info("Loaded known users: %s", known_users)
-            # Try to recover Paddu's ID from known users
-            for uid, name in known_users.items():
-                if uid != str(VINNIE_ID) and name.lower() in ("paddu", "pramodini", "dini"):
-                    PADDU_ID = int(uid)
-                    log.info("Recovered Paddu's ID from memory: %d", PADDU_ID)
-        except Exception as e:
-            log.warning("Could not load known users: %s", e)
-            known_users = {}
+    global conversations, known_users, PADDU_ID, supabase
+    init_supabase()
+    
+    if not supabase:
+        return
 
+    try:
+        # Load known users
+        user_res = supabase.table("known_users").select("*").execute()
+        for row in user_res.data:
+            uid = row["user_id"]
+            name = row["name"]
+            known_users[uid] = name
+            if uid != str(VINNIE_ID) and name.lower() in ("paddu", "pramodini", "dini"):
+                PADDU_ID = int(uid)
+                log.info("Recovered Paddu's ID from DB: %d", PADDU_ID)
+        
+        # Load conversations
+        conv_res = supabase.table("conversations").select("*").order("created_at", desc=False).limit(2000).execute()
+        for row in conv_res.data:
+            cid = row["chat_id"]
+            if cid not in conversations:
+                conversations[cid] = []
+            
+            entry = {"role": row["role"], "content": row["content"]}
+            if row.get("sender_name"):
+                entry["sender_name"] = row["sender_name"]
+            conversations[cid].append(entry)
+            
+        # trim
+        for cid in conversations:
+            if len(conversations[cid]) > MAX_HISTORY:
+                conversations[cid] = conversations[cid][-MAX_HISTORY:]
+                
+        log.info("Memory retrieved from Supabase (%d users, %d chats).", len(known_users), len(conversations))
+    except Exception as e:
+        log.error("Failed to load memory from Supabase: %s", e)
 
 def save_memory():
-    try:
-        CONVERSATIONS_FILE.write_text(json.dumps(conversations, indent=2, ensure_ascii=False), encoding="utf-8")
-        KNOWN_USERS_FILE.write_text(json.dumps(known_users, indent=2, ensure_ascii=False), encoding="utf-8")
-        log.info("Memory saved.")
-    except Exception as e:
-        log.error("Failed to save memory: %s", e)
+    # Deprecated for Supabase, row-by-row inserts handle states.
+    pass
 
 
 # ── Helpers ───────────────────────────────────────────────────
@@ -125,6 +149,17 @@ def add_to_history(chat_key: str, role: str, content: str, sender_name: str = ""
     # Trim to last MAX_HISTORY messages
     if len(conversations[chat_key]) > MAX_HISTORY:
         conversations[chat_key] = conversations[chat_key][-MAX_HISTORY:]
+        
+    if supabase:
+        try:
+            supabase.table("conversations").insert({
+                "chat_id": chat_key,
+                "role": role,
+                "content": content,
+                "sender_name": sender_name
+            }).execute()
+        except Exception as e:
+            log.error("Supabase insert error: %s", e)
 
 
 def build_messages(chat_key: str, current_text: str, sender_name: str) -> list[dict]:
@@ -257,6 +292,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user_id_str not in known_users:
         known_users[user_id_str] = sender_name
         log.info("Learned new user: %s (ID: %d)", sender_name, user_id)
+        if supabase:
+            try:
+                supabase.table("known_users").upsert({"user_id": user_id_str, "name": sender_name}).execute()
+            except Exception as e:
+                log.error("Supabase upsert user error: %s", e)
         # Auto-detect Paddu: if this is a new user who is NOT Vinnie
         if user_id != VINNIE_ID and PADDU_ID is None:
             PADDU_ID = user_id

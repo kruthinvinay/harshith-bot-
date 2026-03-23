@@ -9,4 +9,5 @@ dependencies = [
     "python-dotenv>=1.2.2",
     "python-telegram-bot[job-queue]>=22.6",
     "pytz>=2024.1",
+    "supabase>=2.3.0",
 ]
