@@ -10,4 +10,5 @@ dependencies = [
     "python-telegram-bot[job-queue]>=22.6",
     "pytz>=2024.1",
     "supabase>=2.3.0",
+    "qdrant-client>=1.7.0",
 ]

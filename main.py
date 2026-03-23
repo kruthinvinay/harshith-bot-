@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import uuid
 import logging
 from pathlib import Path
 from dotenv import load_dotenv
@@ -9,6 +10,8 @@ from telegram import Update, Bot
 from datetime import datetime, timedelta
 import pytz
 from supabase import create_client, Client
+from qdrant_client import QdrantClient
+from qdrant_client.models import Distance, VectorParams, PointStruct, Filter, FieldCondition, MatchValue
 from telegram.ext import ApplicationBuilder, MessageHandler, filters, ContextTypes
 
 # ── Setup ──────────────────────────────────────────────────────
@@ -68,10 +71,13 @@ client = OpenAI(
 
 # ── Global state ──────────────────────────────────────────────
 supabase: Client | None = None
-conversations: dict[str, list[dict]] = {}   # chat_id → [{role, content, sender_name}]
-known_users: dict[str, str] = {}            # user_id → display name
+qdrant: QdrantClient | None = None
+conversations: dict[str, list[dict]] = {}
+known_users: dict[str, str] = {}
 
 MAX_HISTORY = 50
+QDRANT_COLLECTION = "harshith_memory"
+EMBED_DIM = 1536
 
 
 # ── Supabase ──────────────────────────────────────────────────
@@ -89,9 +95,102 @@ def init_supabase():
         log.warning("Supabase keys missing. Memory will not persist.")
 
 
+# ── Qdrant ────────────────────────────────────────────────────
+def init_qdrant():
+    global qdrant
+    url = os.getenv("QDRANT_URL")
+    api_key = os.getenv("QDRANT_API_KEY")
+    if url and api_key:
+        try:
+            qdrant = QdrantClient(url=url, api_key=api_key)
+            # Create collection if it doesn't exist
+            collections = [c.name for c in qdrant.get_collections().collections]
+            if QDRANT_COLLECTION not in collections:
+                qdrant.create_collection(
+                    collection_name=QDRANT_COLLECTION,
+                    vectors_config=VectorParams(size=EMBED_DIM, distance=Distance.COSINE),
+                )
+                log.info("Created Qdrant collection '%s'.", QDRANT_COLLECTION)
+            else:
+                log.info("Qdrant collection '%s' already exists.", QDRANT_COLLECTION)
+        except Exception as e:
+            log.error("Failed to init Qdrant: %s", e)
+            qdrant = None
+    else:
+        log.warning("Qdrant keys missing. Vector memory disabled.")
+
+
+def embed_text(text: str) -> list[float] | None:
+    """Generate a 1536-dim embedding using OpenRouter."""
+    try:
+        response = client.embeddings.create(
+            model="openai/text-embedding-3-small",
+            input=text,
+        )
+        return response.data[0].embedding
+    except Exception as e:
+        log.error("Embedding failed: %s", e)
+        return None
+
+
+def store_vector(chat_key: str, role: str, content: str, sender_name: str = ""):
+    """Embed a message and upsert into Qdrant."""
+    if not qdrant:
+        return
+    label = f"[{sender_name}]: {content}" if sender_name else content
+    vec = embed_text(label)
+    if not vec:
+        return
+    try:
+        point = PointStruct(
+            id=str(uuid.uuid4()),
+            vector=vec,
+            payload={
+                "chat_id": chat_key,
+                "role": role,
+                "content": content,
+                "sender_name": sender_name,
+                "timestamp": datetime.now(pytz.timezone("Asia/Kolkata")).isoformat(),
+            },
+        )
+        qdrant.upsert(collection_name=QDRANT_COLLECTION, points=[point])
+    except Exception as e:
+        log.error("Qdrant upsert error: %s", e)
+
+
+def recall_memories(query: str, chat_key: str, top_k: int = 8) -> list[dict]:
+    """Search Qdrant for the most relevant past messages."""
+    if not qdrant:
+        return []
+    vec = embed_text(query)
+    if not vec:
+        return []
+    try:
+        results = qdrant.search(
+            collection_name=QDRANT_COLLECTION,
+            query_vector=vec,
+            limit=top_k,
+            score_threshold=0.35,
+        )
+        memories = []
+        for hit in results:
+            p = hit.payload
+            memories.append({
+                "sender_name": p.get("sender_name", ""),
+                "content": p.get("content", ""),
+                "timestamp": p.get("timestamp", ""),
+                "score": round(hit.score, 3),
+            })
+        return memories
+    except Exception as e:
+        log.error("Qdrant search error: %s", e)
+        return []
+
+
 def load_memory():
     global conversations, known_users, PADDU_ID, supabase
     init_supabase()
+    init_qdrant()
     if not supabase:
         return
     try:
@@ -138,6 +237,7 @@ def add_to_history(chat_key: str, role: str, content: str, sender_name: str = ""
     conversations[chat_key].append(entry)
     if len(conversations[chat_key]) > MAX_HISTORY:
         conversations[chat_key] = conversations[chat_key][-MAX_HISTORY:]
+    # Persist to Supabase
     if supabase:
         try:
             supabase.table("conversations").insert({
@@ -148,6 +248,8 @@ def add_to_history(chat_key: str, role: str, content: str, sender_name: str = ""
             }).execute()
         except Exception as e:
             log.error("Supabase insert error: %s", e)
+    # Persist to Qdrant vector memory
+    store_vector(chat_key, role, content, sender_name)
 
 
 # ── Helpers ───────────────────────────────────────────────────
@@ -175,7 +277,17 @@ def build_messages(chat_key: str, current_text: str, sender_name: str) -> list[d
     else:
         identity_note += "You don't know this person yet. Use the stranger greeting.\n"
 
-    messages = [{"role": "system", "content": SYSTEM_PROMPT + identity_note}]
+    # ── Retrieve relevant memories from Qdrant ──
+    memory_block = ""
+    memories = recall_memories(current_text, chat_key, top_k=8)
+    if memories:
+        memory_block = "\n\n# Relevant memories from past conversations\n"
+        memory_block += "You remember these things from the past. Use them naturally if relevant, but do NOT force them into conversation.\n"
+        for m in memories:
+            who = m['sender_name'] or 'someone'
+            memory_block += f"- {who} once said: \"{m['content']}\"\n"
+
+    messages = [{"role": "system", "content": SYSTEM_PROMPT + identity_note + memory_block}]
 
     history = conversations.get(chat_key, [])
     for msg in history[-30:]:
