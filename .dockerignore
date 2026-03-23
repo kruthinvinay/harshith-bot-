@@ -1,0 +1,17 @@
+# Ignore environment variables
+.env
+
+# Ignore python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+
+# Ignore memory state (start fresh in cloud)
+memory/conversations.json
+memory/known_users.json
+
+# Ignore git
+.git/
+.gitignore

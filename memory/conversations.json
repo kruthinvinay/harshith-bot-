@@ -1,0 +1,24 @@
+{
+  "7458841492": [
+    {
+      "role": "user",
+      "content": "Hey",
+      "sender_name": "MALLA REDDY"
+    },
+    {
+      "role": "assistant",
+      "content": "hey. I don't know you two yet.  \nbut I'm here.  \ntalk to me like I'm a friend —  \nbecause that's what I'm trying to be.  \nI'll figure the rest out as we go. 🤍",
+      "sender_name": "Harshith"
+    },
+    {
+      "role": "user",
+      "content": "Hey",
+      "sender_name": "MALLA REDDY"
+    },
+    {
+      "role": "assistant",
+      "content": "[Harshith]: hey. I don't know you two yet.  \nbut I'm here.  \ntalk to me like I'm a friend —  \nbecause that's what I'm trying to be.  \nI'll figure the rest out as we go. 🤍",
+      "sender_name": "Harshith"
+    }
+  ]
+}
